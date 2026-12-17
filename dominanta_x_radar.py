@@ -29,6 +29,14 @@ dominanta_x_local.py. Отличие одно: в прототипе forecast_co
 Арбитр-правила (пороги ниже) решает параллельно; программа сравнивает,
 чья выбранная доминанта прогнозировала точнее, и ведёт рейтинг R_arb.
 
+Если есть prognozy_agentov.csv (лист «Прогнозы агентов»), каждый агент
+даёт свою вероятность по открытым прогнозам листа «Прогнозы». По закрытым
+считается оценка Брайера каждого агента, из неё — веса, а из весов —
+сводная оценка ансамбля (по открытым прогнозам и по войне за 12 месяцев),
+которая сравнивается с эталоном. Программа пишет out/agent_feedback.md —
+обратную связь каждому агенту (его точность и худшие ошибки) — и называет
+кандидатов на пересмотр настройки или замену.
+
 Отдельно считается внешний эталон — оценка Брайера по закрытым
 прогнозам листа «Прогнозы» (prognozy.csv).
 
@@ -176,6 +184,96 @@ def load_arbiter(data_dir):
                               "confidence": ru_num(r["Уверенность (0–1)"]),
                               "flags": r["Флаги"], "reasoning": r["Обоснование"]}
     return out
+
+
+def load_agent_forecasts(data_dir):
+    """prognozy_agentov.csv -> {(агент, ID): [(дата, p), ...]}."""
+    path = os.path.join(data_dir, "prognozy_agentov.csv")
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    for r in read_rows(path):
+        p = ru_num(r["Вероятность"])
+        if r["Дата"] and r["Агент"] and r["ID прогноза"] and p is not None:
+            if p > 1:          # «35» вместо 0,35
+                p = p / 100
+            out.setdefault((r["Агент"], r["ID прогноза"].strip()), []).append((r["Дата"], p))
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def load_all_forecasts(data_dir):
+    """Все прогнозы листа «Прогнозы»: ID -> поля (и итог y для закрытых)."""
+    out = {}
+    for r in read_rows(os.path.join(data_dir, "prognozy.csv")):
+        st = r["Статус"]
+        out[r["ID"]] = {
+            "id": r["ID"], "topic": r["Тема"], "text": r["Прогноз"], "deadline": r["Срок"],
+            "status": st, "closed": r["Дата итога"],
+            "p_first": ru_num(r["Вероятность: первая"]),
+            "p_last": ru_num(r["Вероятность: последняя"]),
+            "y": 1.0 if st == "сбылся" else (0.0 if st == "не сбылся" else None),
+        }
+    return out
+
+
+def latest_before(series, limit_date=None):
+    """Последняя вероятность агента не позже даты (дата итога), иначе None."""
+    vals = [p for d, p in series if not limit_date or d <= limit_date]
+    return vals[-1] if vals else None
+
+
+def ensemble_report(agent_fc, forecasts, agents):
+    """Брайер по агентам, веса, сводная оценка и сравнение с эталоном."""
+    per = {a: [] for a in agents}            # (ошибка, ID, p, y)
+    ref, ens_err, closed_ids = [], [], []
+    for fid, f in forecasts.items():
+        if f["y"] is None:
+            continue
+        ps = {}
+        for a in agents:
+            p = latest_before(agent_fc.get((a, fid), []), f["closed"] or None)
+            if p is not None:
+                ps[a] = p
+                per[a].append(((p - f["y"]) ** 2, fid, p, f["y"]))
+        if ps:
+            closed_ids.append((fid, ps))
+    brier = {a: (float(np.mean([e for e, *_ in v])) if v else None, len(v)) for a, v in per.items()}
+    weights = {}
+    for a in agents:
+        b, n = brier[a]
+        weights[a] = 1.0 / (b + 0.02) if (b is not None and n >= 3) else None
+    if any(w is None for w in weights.values()):
+        weights = {a: 1.0 for a in agents}   # пока данных мало — равные веса
+    tot = sum(weights.values())
+    weights = {a: w / tot for a, w in weights.items()}
+
+    def combine(ps):
+        ws = {a: weights[a] for a in ps}
+        t = sum(ws.values())
+        return sum(ps[a] * ws[a] for a in ps) / t if t else None
+
+    for fid, ps in closed_ids:
+        f = forecasts[fid]
+        e = combine(ps)
+        ens_err.append((e - f["y"]) ** 2)
+        if f["p_last"] is not None:
+            ref.append((f["p_last"] - f["y"]) ** 2)
+    open_rows = []
+    for fid, f in forecasts.items():
+        if f["status"] != "открыт":
+            continue
+        ps = {a: latest_before(agent_fc.get((a, fid), [])) for a in agents}
+        ps = {a: p for a, p in ps.items() if p is not None}
+        if ps:
+            open_rows.append((fid, combine(ps), f["p_last"], min(ps.values()), max(ps.values()), f["text"]))
+    return {
+        "brier": brier, "weights": weights, "per": per,
+        "ens_brier": (float(np.mean(ens_err)) if ens_err else None, len(ens_err)),
+        "ref_brier_same": (float(np.mean(ref)) if ref else None, len(ref)),
+        "open": open_rows, "combine": combine,
+    }
 
 
 def load_forecasts(data_dir):
@@ -525,6 +623,71 @@ def main():
             rate = f"{ok / n:.0%}" if n else "—"
             print(f"  арбитр-{who:8s} {ok}/{n} = {rate:>4}   R_arb={engine.r_arb[who]:.3f}")
 
+    agent_fc = load_agent_forecasts(args.data) if virtual else {}
+    ens = None
+    if agent_fc:
+        ens = ensemble_report(agent_fc, load_all_forecasts(args.data), engine.agent_ids)
+        print("\nПрогнозы агентов по листу «Прогнозы» (оценка Брайера по закрытым, меньше = лучше):")
+        for a in engine.agent_ids:
+            b, n = ens["brier"][a]
+            print(f"  {a:18s} {('%.3f' % b) if b is not None else '—':>6}  (закрыто {n})  вес {ens['weights'][a]:.2f}")
+        eb, en = ens["ens_brier"]
+        rb, rn = ens["ref_brier_same"]
+        print(f"  {'сводная оценка':18s} {('%.3f' % eb) if eb is not None else '—':>6}  (закрыто {en})")
+        print(f"  {'эталон (последняя)':18s} {('%.3f' % rb) if rb is not None else '—':>6}  (те же прогнозы)")
+        print(f"  {'монета':18s}  0.250")
+        last = list(days)[-1]
+        today = virtual.get(last, {})
+        w12 = {a: g["war_12m"] for a, g in today.items() if g.get("war_12m") is not None}
+        if w12:
+            comb = ens["combine"](w12)
+            print(f"\nСводная оценка войны за 12 мес. на {last}: {comb * 100:.1f}% "
+                  f"(агенты {min(w12.values()) * 100:.1f}–{max(w12.values()) * 100:.1f}%; "
+                  f"эталон {days[last]['war_12m'] * 100:.1f}%)")
+        big = [r for r in ens["open"] if r[2] is not None and abs(r[1] - r[2]) >= 0.20]
+        print("\nОткрытые прогнозы, где сводная оценка расходится с эталоном на 20 п.п. и больше:")
+        for fid, comb, mine, lo, hi, text in sorted(big, key=lambda r: -abs(r[1] - r[2])):
+            print(f"  {fid}: агенты {comb:.0%} ({lo:.0%}–{hi:.0%}), эталон {mine:.0%} — {text[:90]}")
+        if not big:
+            print("  нет")
+
+        # кандидаты на пересмотр и замену
+        eb = ens["ens_brier"][0]
+        cands = []
+        for a in engine.agent_ids:
+            b, n = ens["brier"][a]
+            if b is None:
+                continue
+            if n >= 20 and b >= 0.25:
+                cands.append(f"{a}: заменить (Брайер {b:.3f} не лучше монеты после {n} прогнозов)")
+            elif n >= 5 and eb is not None and b - eb >= 0.03:
+                cands.append(f"{a}: пересмотреть настройку (Брайер {b:.3f} хуже сводной {eb:.3f}, n={n})")
+        print("\nКандидаты на пересмотр настройки (решение — 1-го числа месяца):")
+        print("  " + ("\n  ".join(cands) if cands else "нет (мало закрытых прогнозов или все в норме)"))
+
+        # обратная связь агентам
+        fb_path = os.path.join(os.path.dirname(os.path.abspath(args.log)) or ".", "agent_feedback.md")
+        with open(fb_path, "w", encoding="utf-8") as f:
+            f.write(f"# Обратная связь агентам на {last}\n")
+            for a in engine.agent_ids:
+                ok, n = engine.hits[a]
+                b, bn = ens["brier"][a]
+                f.write(f"\n## {a}\n")
+                f.write(f"- Направление индекса на завтра: верно {ok} из {n}"
+                        f"{' (наивное правило «без изменений» — ориентир)' if n else ''}\n")
+                f.write(f"- Вероятности по закрытым прогнозам: Брайер "
+                        f"{('%.3f' % b) if b is not None else '—'} по {bn} (монета 0,25; "
+                        f"сводная оценка {('%.3f' % eb) if eb is not None else '—'})\n")
+                worst = sorted(ens["per"][a], reverse=True)[:3]
+                for err, fid, p, y in worst:
+                    if err >= 0.16:
+                        f.write(f"- Ошибка: {fid} — ты дал {p:.0%}, итог «{'сбылся' if y else 'не сбылся'}»\n")
+                flags = [r for r in engine.log[-7:] if a in str(r.get("arbiter_reasoning", ""))]
+                if flags:
+                    f.write(f"- Арбитр упоминал тебя за последние 7 дней: "
+                            f"{'; '.join(r['date'] for r in flags)}\n")
+        print(f"\nОбратная связь агентам: {fb_path}")
+
     br = brier_report(load_forecasts(args.data))
     print("\nВнешний эталон — закрытые прогнозы листа «Прогнозы» (оценка Брайера, меньше = лучше):")
     print(f"  закрыто {br['closed']}, сбылось {br['hit_rate']:.0%}")
@@ -539,6 +702,9 @@ def main():
     with open(args.log, "w", encoding="utf-8") as f:
         json.dump({"days": engine.log, "agent_hits": engine.hits,
                    "arbiter_hits": engine.arb_hits, "r_arb": engine.r_arb,
+                   "agent_brier": ens["brier"] if ens else None,
+                   "ensemble_brier": ens["ens_brier"] if ens else None,
+                   "weights": ens["weights"] if ens else None,
                    "r_d": engine.r_d, "brier": br}, f, ensure_ascii=False, indent=2)
     print(f"\nЖурнал: {args.log}")
 
