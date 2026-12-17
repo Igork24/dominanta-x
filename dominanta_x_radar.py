@@ -24,6 +24,11 @@ dominanta_x_local.py. Отличие одно: в прототипе forecast_co
 вероятности и прогноз направления индекса на завтра. Оценки по методике
 (лист «Индекс Европы») служат эталоном для сравнения.
 
+Если в data/ есть arbitr.csv (лист «Арбитр»), доминанту выбирает
+арбитр-ИИ — пятая копия Claude с чек-листом из dominanta_x.py.
+Арбитр-правила (пороги ниже) решает параллельно; программа сравнивает,
+чья выбранная доминанта прогнозировала точнее, и ведёт рейтинг R_arb.
+
 Отдельно считается внешний эталон — оценка Брайера по закрытым
 прогнозам листа «Прогнозы» (prognozy.csv).
 
@@ -158,6 +163,21 @@ def load_virtual_agents(data_dir):
     return out
 
 
+def load_arbiter(data_dir):
+    """arbitr.csv -> {дата: решение арбитра-ИИ}; пусто, если файла нет."""
+    path = os.path.join(data_dir, "arbitr.csv")
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    for r in read_rows(path):
+        dec = r["Решение"].strip().upper()
+        if r["Дата"] and dec in ("HOLD", "SWITCH", "FREEZE"):
+            out[r["Дата"]] = {"decision": dec, "dominant": r["Доминанта"].strip(),
+                              "confidence": ru_num(r["Уверенность (0–1)"]),
+                              "flags": r["Флаги"], "reasoning": r["Обоснование"]}
+    return out
+
+
 def load_forecasts(data_dir):
     out = []
     for r in read_rows(os.path.join(data_dir, "prognozy.csv")):
@@ -285,6 +305,9 @@ class RadarEngine:
         self.prev_index = None
         self.pending = None   # прогнозы всех агентов, ждущие проверки завтрашним днём
         self.log = []
+        # сравнение арбитров: [доминанта прогнозировала верно, проверок]
+        self.arb_hits = {"ИИ": [0, 0], "правила": [0, 0]}
+        self.r_arb = {"ИИ": 0.5, "правила": 0.5}
 
     def _learn(self, today_index):
         """Проверка вчерашних прогнозов по сегодняшнему факту."""
@@ -310,10 +333,23 @@ class RadarEngine:
                 self.automatism[dom] = max(0.0, self.automatism[dom] - 0.08)
                 self.error_streak += 1
             report["dominant_ok"] = ok
+        # оценка арбитров: верно ли прогнозировала выбранная каждым доминанта;
+        # «не хуже остальных» — если никто из агентов не угадал, арбитр не виноват
+        any_ok = any(report["agents"].values())
+        report["arbiters"] = {}
+        for who, pick in self.pending.get("picks", {}).items():
+            if pick not in report["agents"]:
+                continue
+            ok = report["agents"][pick]
+            self.arb_hits[who][0] += int(ok)
+            self.arb_hits[who][1] += 1
+            fair = ok or not any_ok
+            self.r_arb[who] = self.r_arb[who] * (1 - ALPHA) + ALPHA * (1.0 if fair else 0.0)
+            report["arbiters"][who] = ok
         return report
 
-    def run_day(self, date, s, given=None):
-        """given — готовые интерпретации виртуальных агентов за день (или None)."""
+    def run_day(self, date, s, given=None, arb=None):
+        """given — интерпретации виртуальных агентов за день; arb — решение арбитра-ИИ."""
         learned = self._learn(s.get("index"))
         delta_s = compute_delta(s, self.prev_s)
         prev_idx = self.prev_index
@@ -355,21 +391,40 @@ class RadarEngine:
             flags.append("кандидат заметно сильнее")
         else:
             decision = "HOLD"
+        rule_decision = decision
+        rule_pick = best if decision == "SWITCH" else self.dominant_id
+
+        source = "правила"
+        if arb and (arb["decision"] != "SWITCH" or arb["dominant"] in interps) \
+                and (arb["decision"] == "SWITCH" or self.dominant_id is not None):
+            decision, source = arb["decision"], "ИИ"
+            new_dom = arb["dominant"] if decision == "SWITCH" else self.dominant_id
+            if decision != "SWITCH" and arb["dominant"] and arb["dominant"] != self.dominant_id:
+                flags.append(f"арбитр-ИИ назвал доминантой {arb['dominant']} без SWITCH — оставлена прежняя")
+        else:
+            new_dom = rule_pick
+            if arb:
+                flags.append("решение арбитра-ИИ не применимо — решили правила")
 
         if decision == "SWITCH":
-            self.dominant_id, self.dominant_age = best, 0
+            self.dominant_id, self.dominant_age = new_dom, 0
             self.error_streak = 0
         elif decision == "HOLD":
             self.dominant_age += 1
         self.frozen = decision == "FREEZE"
 
-        self.pending = {"dominant": self.dominant_id,
+        picks = {"правила": rule_pick}
+        if source == "ИИ":
+            picks["ИИ"] = self.dominant_id
+        self.pending = {"dominant": self.dominant_id, "picks": picks,
                         "dirs": {a: interps[a]["forecast_dir"] for a in ids}}
         rec = {
             "date": date, "index": s.get("index"), "war_12m": s.get("war_12m"),
             "delta_S": {k: v for k, v in delta_s.items() if v != 0},
             "class": sc_class, "entropy": H, "flux": round(flux, 3),
             "scores": scores, "decision": decision, "flags": flags,
+            "decided_by": source, "rule_decision": rule_decision, "rule_pick": rule_pick,
+            "arbiter_reasoning": (arb or {}).get("reasoning", ""),
             "dominant": self.dominant_id, "dominant_age": self.dominant_age,
             "dominant_interpretation": interps[self.dominant_id]["interpretation"],
             "dominant_forecast": interps[self.dominant_id]["forecast"],
@@ -406,6 +461,7 @@ def main():
 
     days = load_days(args.data)
     virtual = load_virtual_agents(args.data)
+    arbiter = load_arbiter(args.data) if virtual else {}
     if virtual:
         names = []
         for d in sorted(virtual):
@@ -422,7 +478,7 @@ def main():
     print(f"Dominanta X × радар: {len(days)} дн. ({next(iter(days))} … {list(days)[-1]}); "
           f"агенты: {mode}\n")
     for date, s in days.items():
-        r = engine.run_day(date, s, virtual.get(date))
+        r = engine.run_day(date, s, virtual.get(date), arbiter.get(date))
         chk = r["checked_yesterday"]
         chk_txt = ""
         if chk and "dominant_ok" in chk:
@@ -431,6 +487,8 @@ def main():
         print(f"{date}  индекс {r['index']:>5}  ΔS: {moved}")
         print(f"            {r['decision']:6s} D_x={r['dominant']} (возраст {r['dominant_age']}),"
               f" H={r['entropy']:.3f}, класс {r['class']}{chk_txt}")
+        print(f"            решил арбитр-{r['decided_by']}; правила выбрали бы "
+              f"{r['rule_decision']} → {r['rule_pick']}")
         print(f"            прогноз доминанты: {r['dominant_forecast']}")
 
     print("\nТочность прогнозов направления индекса на завтра (реальные исходы):")
@@ -461,6 +519,12 @@ def main():
                   + (f";  война за 12 мес.: {np.mean(w12) * 100:+.1f} п.п." if w12 else "")
                   + f"  (дней: {n})")
 
+    if arbiter:
+        print("\nАрбитры: верно ли прогнозировала выбранная доминанта (R_arb — «не хуже остальных»):")
+        for who, (ok, n) in engine.arb_hits.items():
+            rate = f"{ok / n:.0%}" if n else "—"
+            print(f"  арбитр-{who:8s} {ok}/{n} = {rate:>4}   R_arb={engine.r_arb[who]:.3f}")
+
     br = brier_report(load_forecasts(args.data))
     print("\nВнешний эталон — закрытые прогнозы листа «Прогнозы» (оценка Брайера, меньше = лучше):")
     print(f"  закрыто {br['closed']}, сбылось {br['hit_rate']:.0%}")
@@ -474,6 +538,7 @@ def main():
 
     with open(args.log, "w", encoding="utf-8") as f:
         json.dump({"days": engine.log, "agent_hits": engine.hits,
+                   "arbiter_hits": engine.arb_hits, "r_arb": engine.r_arb,
                    "r_d": engine.r_d, "brier": br}, f, ensure_ascii=False, indent=2)
     print(f"\nЖурнал: {args.log}")
 
