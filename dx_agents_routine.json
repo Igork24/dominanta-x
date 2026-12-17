@@ -1,0 +1,11 @@
+{
+  "_comment": "Конфигурация для ежедневной сводки: ответы агентов Claude и арбитра готовит сводка и кладёт в out/dx_answers.json (ключи «<ID вопроса>|<агент>|generate», «…|discuss», «<ID>|arbiter|generate»). Имена агентов должны совпадать с активными в листе «Настройки агентов»; сводка обновляет этот файл, если состав агентов изменился. Сюда же можно добавить агентов ChatGPT/Gemini (provider openai/gemini), когда появятся ключи API.",
+  "discuss": true,
+  "agents": [
+    {"name": "Скептик", "provider": "file", "path": "out/dx_answers.json"},
+    {"name": "Военный аналитик", "provider": "file", "path": "out/dx_answers.json"},
+    {"name": "Политолог", "provider": "file", "path": "out/dx_answers.json"},
+    {"name": "Адвокат эскалации", "provider": "file", "path": "out/dx_answers.json"}
+  ],
+  "arbiter": {"provider": "file", "path": "out/dx_answers.json", "enabled": true}
+}
