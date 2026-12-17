@@ -798,9 +798,8 @@ class DominantaXAdversarial:
         # OBSERVE
         s_curr  = self.preprocessor.extract(frame)
         delta_s = compute_delta(s_curr, self.prev_s)
-        self.prev_s = s_curr
-
         prev_flow = (self.prev_s or {}).get("flow_speed", 1.0)
+        self.prev_s = s_curr
         flux  = s_curr["flow_speed"] / (prev_flow + 0.001)
         kappa = classify(delta_s, flux)
 
