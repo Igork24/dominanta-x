@@ -17,6 +17,13 @@ DOMINANTA X — адаптер к реальным данным радара (б
 dominanta_x_local.py. Отличие одно: в прототипе forecast_correct
 имитировался (len(forecast) > 15), здесь он берётся из данных.
 
+Если в data/ есть agenty.csv (лист «Агенты»), вместо правил-заглушек
+работают виртуальные агенты: четыре независимые копии Claude с разными
+настройками («Скептик», «Военный аналитик», «Политолог», «Адвокат
+эскалации»), каждая из которых ежедневно ставит свои 10 признаков,
+вероятности и прогноз направления индекса на завтра. Оценки по методике
+(лист «Индекс Европы») служат эталоном для сравнения.
+
 Отдельно считается внешний эталон — оценка Брайера по закрытым
 прогнозам листа «Прогнозы» (prognozy.csv).
 
@@ -119,6 +126,36 @@ def load_days(data_dir):
             days[d][RADAR_TOPICS[topic]] = ru_num(r["Балл (1–50)"]) if "Балл (1–50)" in r \
                 else ru_num(list(r.values())[13])
     return OrderedDict(sorted(days.items()))
+
+
+def load_virtual_agents(data_dir):
+    """agenty.csv -> {дата: {агент: интерпретация}}; пусто, если файла нет."""
+    path = os.path.join(data_dir, "agenty.csv")
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    for r in read_rows(path):
+        d, name = r["Дата"], r["Агент"]
+        signs = [ru_num(r[n]) for n in SIGNS]
+        if not d or not name or any(v is None for v in signs):
+            continue
+        key = [f"s{int(x)}" for x in r["Ключевые признаки"].replace(";", ",").split(",")
+               if x.strip().isdigit()]
+        fdir = ru_num(r["Индекс завтра (−1/0/+1)"])
+        out.setdefault(d, {})[name] = {
+            "interpretation": r["Главный довод"],
+            "key_signals": key or ["s1"],
+            "confidence": ru_num(r["Уверенность (0–1)"]) or 0.5,
+            "forecast_dir": int(fdir) if fdir is not None else 0,
+            "forecast": {1: "индекс напряжённости завтра вырастет",
+                         -1: "индекс напряжённости завтра снизится",
+                         0: "индекс напряжённости завтра не изменится"}[int(fdir or 0)],
+            "signs": signs,
+            "war_30d": ru_num(r["Война за 30 дней"]),
+            "war_12m": ru_num(r["Война за 12 месяцев"]),
+            "clash_12m": ru_num(r["Столкновение с погибшими за 12 месяцев"]),
+        }
+    return out
 
 
 def load_forecasts(data_dir):
@@ -235,10 +272,11 @@ def classify(delta_s, flux):
 # ─────────────────────────────────────────────
 
 class RadarEngine:
-    def __init__(self):
-        self.r_d = {a: 0.5 for a in AGENTS}
-        self.automatism = {a: 0.0 for a in AGENTS}
-        self.hits = {a: [0, 0] for a in AGENTS}   # [верно, всего] по всем агентам
+    def __init__(self, agent_ids=None):
+        self.agent_ids = list(agent_ids or AGENTS)
+        self.r_d = {a: 0.5 for a in self.agent_ids}
+        self.automatism = {a: 0.0 for a in self.agent_ids}
+        self.hits = {a: [0, 0] for a in self.agent_ids}   # [верно, всего] по всем агентам
         self.dominant_id = None
         self.dominant_age = 0
         self.error_streak = 0
@@ -255,12 +293,14 @@ class RadarEngine:
         actual = int(np.sign(round(today_index - self.prev_index, 3)))
         report = {"actual_dir": actual, "agents": {}}
         for aid, fdir in self.pending["dirs"].items():
+            if aid not in self.hits:
+                continue
             ok = fdir == actual
             self.hits[aid][0] += int(ok)
             self.hits[aid][1] += 1
             report["agents"][aid] = ok
         dom = self.pending["dominant"]
-        if dom:
+        if dom and dom in report["agents"]:
             ok = report["agents"][dom]
             self.r_d[dom] = self.r_d[dom] * (1 - ALPHA) + ALPHA * (1.0 if ok else 0.0)
             if ok:
@@ -272,20 +312,25 @@ class RadarEngine:
             report["dominant_ok"] = ok
         return report
 
-    def run_day(self, date, s):
+    def run_day(self, date, s, given=None):
+        """given — готовые интерпретации виртуальных агентов за день (или None)."""
         learned = self._learn(s.get("index"))
         delta_s = compute_delta(s, self.prev_s)
         prev_idx = self.prev_index
         flux = (s["index"] / prev_idx) if (prev_idx and s.get("index")) else 1.0
         self.prev_s, self.prev_index = s, s.get("index")
 
-        interps = {a: agent_interpret(a, s, delta_s) for a in AGENTS}
+        if given:
+            interps = {a: given[a] for a in self.agent_ids if a in given}
+        else:
+            interps = {a: agent_interpret(a, s, delta_s) for a in self.agent_ids}
+        ids = list(interps)
         sc_class = classify(delta_s, flux)
         scores = {a: score_agent(interps[a],
                                  {k: v for k, v in interps.items() if k != a},
-                                 delta_s, sc_class) for a in AGENTS}
+                                 delta_s, sc_class) for a in ids}
         # рейтинг R_D, накопленный на реальных исходах, входит в итоговый балл
-        scores = {a: round(0.7 * scores[a] + 0.3 * self.r_d[a], 4) for a in AGENTS}
+        scores = {a: round(0.7 * scores[a] + 0.3 * self.r_d[a], 4) for a in ids}
         best = max(scores, key=scores.get)
         H = compute_entropy(interps, self.error_streak, flux)
 
@@ -301,6 +346,9 @@ class RadarEngine:
             flags.append("высокая энтропия")
         elif signal == 0:
             decision = "FREEZE"     # день без изменений: доминанта не пересматривается
+        elif self.dominant_id not in scores:
+            decision = "SWITCH"
+            flags.append("доминанта не дала оценку")
         elif best != self.dominant_id and \
                 scores[best] - scores[self.dominant_id] > SWITCH_MARGIN:
             decision = "SWITCH"
@@ -316,7 +364,7 @@ class RadarEngine:
         self.frozen = decision == "FREEZE"
 
         self.pending = {"dominant": self.dominant_id,
-                        "dirs": {a: interps[a]["forecast_dir"] for a in AGENTS}}
+                        "dirs": {a: interps[a]["forecast_dir"] for a in ids}}
         rec = {
             "date": date, "index": s.get("index"), "war_12m": s.get("war_12m"),
             "delta_S": {k: v for k, v in delta_s.items() if v != 0},
@@ -357,10 +405,24 @@ def main():
     args = ap.parse_args()
 
     days = load_days(args.data)
-    engine = RadarEngine()
-    print(f"Dominanta X × радар: {len(days)} дней ({next(iter(days))} … {list(days)[-1]})\n")
+    virtual = load_virtual_agents(args.data)
+    if virtual:
+        names = []
+        for d in sorted(virtual):
+            names += [n for n in virtual[d] if n not in names]
+        days = OrderedDict((d, s) for d, s in days.items() if d in virtual)
+        engine = RadarEngine(names)
+        mode = f"виртуальные агенты ({', '.join(names)})"
+    else:
+        engine = RadarEngine()
+        mode = "правила-заглушки (agenty.csv не найден)"
+    if not days:
+        print("Нет дней с данными.")
+        return
+    print(f"Dominanta X × радар: {len(days)} дн. ({next(iter(days))} … {list(days)[-1]}); "
+          f"агенты: {mode}\n")
     for date, s in days.items():
-        r = engine.run_day(date, s)
+        r = engine.run_day(date, s, virtual.get(date))
         chk = r["checked_yesterday"]
         chk_txt = ""
         if chk and "dominant_ok" in chk:
@@ -374,13 +436,30 @@ def main():
     print("\nТочность прогнозов направления индекса на завтра (реальные исходы):")
     for a, (ok, n) in engine.hits.items():
         rate = f"{ok / n:.0%}" if n else "—"
-        print(f"  {a:12s} {ok}/{n} = {rate:>4}   R_D={engine.r_d[a]:.3f}")
+        print(f"  {a:18s} {ok}/{n} = {rate:>4}   R_D={engine.r_d[a]:.3f}")
     naive_ok = sum(1 for r in engine.log[1:] if r["checked_yesterday"]
                    and r["checked_yesterday"]["actual_dir"] == 0)
     naive_n = sum(1 for r in engine.log[1:] if r["checked_yesterday"])
     if naive_n:
-        print(f"  {'наивный':12s} {naive_ok}/{naive_n} = {naive_ok / naive_n:.0%}"
+        print(f"  {'наивный':18s} {naive_ok}/{naive_n} = {naive_ok / naive_n:.0%}"
               "   («завтра без изменений»)")
+
+    if virtual:
+        print("\nРасхождение с эталоном (оценки по методике), среднее по дням:")
+        for a in engine.agent_ids:
+            dif, w12, n = [], [], 0
+            for d, s in days.items():
+                g = virtual.get(d, {}).get(a)
+                if not g:
+                    continue
+                ref = [s[f"s{i}"] for i in range(1, 11)]
+                dif.append(np.mean([abs(x - y) for x, y in zip(g["signs"], ref)]))
+                if g["war_12m"] is not None and s.get("war_12m") is not None:
+                    w12.append(g["war_12m"] - s["war_12m"])
+                n += 1
+            print(f"  {a:18s} признаки: {np.mean(dif):.2f} балла"
+                  + (f";  война за 12 мес.: {np.mean(w12) * 100:+.1f} п.п." if w12 else "")
+                  + f"  (дней: {n})")
 
     br = brier_report(load_forecasts(args.data))
     print("\nВнешний эталон — закрытые прогнозы листа «Прогнозы» (оценка Брайера, меньше = лучше):")
