@@ -100,6 +100,9 @@ class Engine:
         if not q.id or not self.ledger.get_question(q.id):
             self.ledger.add_question(q)
         notes = []
+        for prov in [a.provider for a in self.agents] + ([self.arbiter] if self.arbiter else []):
+            if hasattr(prov, "qid"):
+                prov.qid = q.id      # файловый поставщик выбирает ответ по ID вопроса
         base = f"{q.base_rate:.0%}" if q.base_rate is not None else "не посчитана"
 
         # GENERATE — независимо
@@ -207,6 +210,23 @@ class Engine:
         except (ProviderError, ValueError, KeyError, TypeError) as e:
             rules["note"] = f"арбитр-ИИ не ответил ({e}) — решили правила"
             return rules
+
+
+def to_dict(res):
+    """Итог прогона в виде словаря (для записи в таблицу)."""
+    fin = res.final.get(res.dominant) if res.dominant else None
+    return {
+        "id": res.question.id, "run_id": res.run_id,
+        "p_ensemble": res.p_ensemble, "spread": res.spread,
+        "decision": res.decision, "arbiter_source": res.arbiter.get("source"),
+        "dominant": res.dominant, "p_dominant": res.p_dominant,
+        "dominant_argument": fin.argument if fin and fin.ok else "",
+        "arbiter_reasoning": res.arbiter.get("reasoning", ""),
+        "weights": res.weights,
+        "agents": {n: {"first": res.first[n].probability, "final": res.final[n].probability,
+                       "error": res.final[n].error} for n in res.first},
+        "notes": res.notes,
+    }
 
 
 def summary(res):

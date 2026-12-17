@@ -103,6 +103,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(res.dominant, "Политолог")
         self.assertEqual(res.arbiter["source"], "ИИ")
 
+    def test_file_provider_per_question(self):
+        path = os.path.join(self.tmp.name, "a.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"V1|X|generate": {"probability": 0.8}, "V2|X|generate": {"probability": 0.1},
+                       "V1|Y|generate": {"probability": 0.7}, "V2|Y|generate": {"probability": 0.2}}, f)
+        agents = [{"name": n, "provider": "file", "path": path} for n in ("X", "Y")]
+        e = Engine(agents, self.led, discuss=False)
+        r1, r2 = e.run(q(id="V1")), e.run(q(id="V2"))
+        self.assertGreater(r1.p_ensemble, 0.7)
+        self.assertLess(r2.p_ensemble, 0.2)
+
     def test_validation(self):
         with self.assertRaises(ValueError):
             Engine(MOCKS, self.led).run(q(criteria=" "))

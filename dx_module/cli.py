@@ -15,7 +15,7 @@ import json
 import os
 import sys
 
-from .engine import Engine, summary
+from .engine import Engine, summary, to_dict
 from .ledger import Ledger
 from .question import Question
 
@@ -54,7 +54,10 @@ def cmd_ask(args, led):
     q = Question(text=args.text, criteria=args.criteria, deadline=args.deadline,
                  topic=args.topic, base_rate=args.base_rate, id=args.id)
     res = Engine(agents, led, arbiter=arb, discuss=discuss and not args.no_discuss).run(q, facts)
-    print(summary(res))
+    if args.json:
+        print(json.dumps(to_dict(res), ensure_ascii=False, indent=1))
+    else:
+        print(summary(res))
 
 
 def cmd_resolve(args, led):
@@ -154,6 +157,7 @@ def main(argv=None):
     a.add_argument("--config", default="dx_agents.json")
     a.add_argument("--id", help="ID вопроса (для повторного прогона того же вопроса)")
     a.add_argument("--no-discuss", action="store_true", help="без фазы обсуждения")
+    a.add_argument("--json", action="store_true", help="вывести итог в JSON")
 
     r = sub.add_parser("resolve", help="записать исход вопроса")
     r.add_argument("qid")

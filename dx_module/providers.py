@@ -115,13 +115,17 @@ class FileProvider(Provider):
         super().__init__(**kw)
         self.path, self.agent_name = path, agent_name
         self.phase = "generate"
+        self.qid = None
 
     def complete(self, system, user):
         with open(self.path, encoding="utf-8") as f:
             answers = json.load(f)
-        key = f"{self.agent_name}|{self.phase}"
-        if key not in answers:
-            raise ProviderError(f"в {self.path} нет ответа для {key}")
+        # сначала ответ на конкретный вопрос «<ID>|<агент>|<фаза>», затем общий «<агент>|<фаза>»
+        keys = ([f"{self.qid}|{self.agent_name}|{self.phase}"] if self.qid else []) + \
+               [f"{self.agent_name}|{self.phase}"]
+        key = next((k for k in keys if k in answers), None)
+        if key is None:
+            raise ProviderError(f"в {self.path} нет ответа для {keys[0]}")
         a = answers[key]
         return a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
 
